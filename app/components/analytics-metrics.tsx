@@ -22,9 +22,9 @@ export function formatRevenue(cents: number) {
   return usdFormatter.format(cents / 100);
 }
 
-/** `rate` is a 0–1 ratio; null (empty cohort) shows as a dash. */
-export function formatCompletionRate(rate: number | null) {
-  return rate === null ? "—" : `${Math.round(rate * 100)}%`;
+/** `fraction` is 0–1; null (nothing to measure) shows as a dash. */
+export function formatPercent(fraction: number | null) {
+  return fraction === null ? "—" : `${Math.round(fraction * 100)}%`;
 }
 
 export function formatRating(rating: number | null) {
@@ -108,7 +108,7 @@ export function MetricTiles({
       />
       <MetricTile
         title="Completion rate"
-        value={formatCompletionRate(metrics.completionRate)}
+        value={formatPercent(metrics.completionRate)}
         caption={`Of students enrolled · ${rangeLabel}`}
       />
       <MetricTile

@@ -1,7 +1,7 @@
 import { Link, data, isRouteErrorResponse } from "react-router";
 import type { Route } from "./+types/instructor.$courseId.analytics";
 import { z } from "zod";
-import { AlertTriangle, ArrowLeft, BookOpen } from "lucide-react";
+import { AlertTriangle, ArrowLeft, BookOpen, ClipboardList } from "lucide-react";
 import { requireStaff } from "~/lib/access.server";
 import { parseParams } from "~/lib/validation";
 import {
@@ -11,6 +11,7 @@ import {
 import {
   getCourseAnalytics,
   type LessonDropOff,
+  type QuizStats,
 } from "~/services/analyticsService";
 import { getCourseById } from "~/services/courseService";
 import { Card, CardContent, CardHeader, CardTitle } from "~/components/ui/card";
@@ -18,7 +19,7 @@ import { Button } from "~/components/ui/button";
 import {
   MetricTiles,
   RangePicker,
-  formatCompletionRate,
+  formatPercent,
 } from "~/components/analytics-metrics";
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -98,7 +99,7 @@ function LessonDropOff({ lessons }: { lessons: LessonDropOff[] }) {
             </div>
             <p className="text-sm tabular-nums sm:w-28 sm:text-right">
               <span className="font-medium">
-                {formatCompletionRate(lesson.completionRate)}
+                {formatPercent(lesson.completionRate)}
               </span>
               <span className="ml-1 text-xs text-muted-foreground">
                 ({lesson.completedCount})
@@ -108,6 +109,67 @@ function LessonDropOff({ lessons }: { lessons: LessonDropOff[] }) {
         );
       })}
     </ol>
+  );
+}
+
+const headerCell =
+  "px-4 py-3 text-xs font-medium uppercase tracking-wider text-muted-foreground";
+const numberCell = "px-4 py-3 text-right text-sm tabular-nums";
+
+function QuizTable({
+  quizzes,
+  rangeLabel,
+}: {
+  quizzes: QuizStats[];
+  rangeLabel: string;
+}) {
+  if (quizzes.length === 0 || quizzes.every((q) => q.studentsAttempted === 0)) {
+    return (
+      <div className="py-8 text-center">
+        <ClipboardList className="mx-auto mb-3 size-8 text-muted-foreground/50" />
+        <p className="text-muted-foreground">
+          {quizzes.length === 0
+            ? "This course has no quizzes yet."
+            : `No quiz attempts in the ${rangeLabel.toLowerCase()}.`}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full">
+        <thead>
+          <tr className="border-b border-border bg-muted/50">
+            <th className={`${headerCell} text-left`}>Quiz</th>
+            <th className={`${headerCell} text-left`}>Lesson</th>
+            <th className={`${headerCell} text-right`}>Students attempted</th>
+            <th className={`${headerCell} text-right`}>Pass rate</th>
+            <th className={`${headerCell} text-right`}>Avg. best score</th>
+          </tr>
+        </thead>
+        <tbody>
+          {quizzes.map((quiz) => (
+            <tr
+              key={quiz.quizId}
+              className="border-b border-border last:border-0"
+            >
+              <td className="px-4 py-3 text-sm font-medium">{quiz.title}</td>
+              <td className="px-4 py-3 text-sm text-muted-foreground">
+                {quiz.lessonTitle}
+              </td>
+              <td className={numberCell}>{quiz.studentsAttempted}</td>
+              <td className={numberCell}>
+                {formatPercent(quiz.passRate)}
+              </td>
+              <td className={numberCell}>
+                {formatPercent(quiz.averageBestScore)}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -165,6 +227,22 @@ export default function CourseAnalytics({ loaderData }: Route.ComponentProps) {
         </CardHeader>
         <CardContent>
           <LessonDropOff lessons={analytics.dropOff} />
+        </CardContent>
+      </Card>
+
+      <Card className="mt-6">
+        <CardHeader>
+          <CardTitle>Quizzes</CardTitle>
+          <p className="text-sm text-muted-foreground">
+            Attempts made in the {ANALYTICS_RANGE_LABELS[range].toLowerCase()},
+            counting each student's best attempt
+          </p>
+        </CardHeader>
+        <CardContent className="p-0 pb-2">
+          <QuizTable
+            quizzes={analytics.quizzes}
+            rangeLabel={ANALYTICS_RANGE_LABELS[range]}
+          />
         </CardContent>
       </Card>
     </div>

@@ -114,6 +114,28 @@ function completeLesson(userId: number, lessonId: number) {
     .run();
 }
 
+const PASSING_SCORE = 0.7;
+
+function addQuiz(lessonId: number, title: string) {
+  return testDb
+    .insert(schema.quizzes)
+    .values({ lessonId, title, passingScore: PASSING_SCORE })
+    .returning()
+    .get();
+}
+
+function attemptQuiz(
+  userId: number,
+  quizId: number,
+  score: number,
+  attemptedAt: string
+) {
+  testDb
+    .insert(schema.quizAttempts)
+    .values({ userId, quizId, score, passed: score >= PASSING_SCORE, attemptedAt })
+    .run();
+}
+
 describe("analyticsService", () => {
   beforeEach(() => {
     testDb = createTestDb();
@@ -420,6 +442,80 @@ describe("analyticsService", () => {
 
       expect(dropOff).toEqual([
         { lessonId: lesson.id, title: "Intro", completedCount: 0, completionRate: null },
+      ]);
+    });
+
+    it("counts each student once, by their best attempt", () => {
+      const lesson = addLesson(addModule(base.course.id, "Module", 1).id, "Intro", 1);
+      const quiz = addQuiz(lesson.id, "Intro quiz");
+      const retaker = createUser();
+      attemptQuiz(retaker.id, quiz.id, 0.4, daysAgo(5));
+      attemptQuiz(retaker.id, quiz.id, 0.9, daysAgo(4));
+      attemptQuiz(retaker.id, quiz.id, 0.8, daysAgo(3));
+      const failer = createUser();
+      attemptQuiz(failer.id, quiz.id, 0.5, daysAgo(2));
+
+      const { quizzes } = getCourseAnalytics(base.course.id, "30d", NOW);
+
+      expect(quizzes).toEqual([
+        {
+          quizId: quiz.id,
+          title: "Intro quiz",
+          lessonId: lesson.id,
+          lessonTitle: "Intro",
+          studentsAttempted: 2,
+          passRate: 0.5,
+          averageBestScore: 0.7,
+        },
+      ]);
+    });
+
+    it("counts a student who passed then failed as a pass, at their best score", () => {
+      const lesson = addLesson(addModule(base.course.id, "Module", 1).id, "Intro", 1);
+      const quiz = addQuiz(lesson.id, "Intro quiz");
+      const student = createUser();
+      attemptQuiz(student.id, quiz.id, 0.8, daysAgo(5));
+      attemptQuiz(student.id, quiz.id, 0.2, daysAgo(1));
+
+      const { quizzes } = getCourseAnalytics(base.course.id, "30d", NOW);
+
+      expect(quizzes).toEqual([
+        expect.objectContaining({
+          studentsAttempted: 1,
+          passRate: 1,
+          averageBestScore: 0.8,
+        }),
+      ]);
+    });
+
+    it("counts only attempts made in range", () => {
+      const lesson = addLesson(addModule(base.course.id, "Module", 1).id, "Intro", 1);
+      const quiz = addQuiz(lesson.id, "Intro quiz");
+      const quiet = addQuiz(lesson.id, "Quiet quiz");
+      const student = createUser();
+      // Passed before the range; only the failing in-range attempt counts.
+      attemptQuiz(student.id, quiz.id, 1, daysAgo(40));
+      attemptQuiz(student.id, quiz.id, 0.3, daysAgo(10));
+      attemptQuiz(createUser().id, quiet.id, 0.9, daysAgo(31));
+      const otherCourse = createCourse("Other Course", base.instructor.id);
+      const elsewhere = addLesson(addModule(otherCourse.id, "M", 1).id, "Not ours", 1);
+      attemptQuiz(createUser().id, addQuiz(elsewhere.id, "Not ours").id, 0.9, daysAgo(1));
+
+      const { quizzes } = getCourseAnalytics(base.course.id, "30d", NOW);
+
+      expect(quizzes).toEqual([
+        expect.objectContaining({
+          quizId: quiz.id,
+          studentsAttempted: 1,
+          passRate: 0,
+          averageBestScore: 0.3,
+        }),
+        expect.objectContaining({
+          quizId: quiet.id,
+          studentsAttempted: 0,
+          passRate: null,
+          averageBestScore: null,
+        }),
       ]);
     });
   });

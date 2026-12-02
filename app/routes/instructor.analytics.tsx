@@ -22,7 +22,7 @@ import { CourseStatusBadge } from "~/components/course-status-badge";
 import {
   MetricTiles,
   RangePicker,
-  formatCompletionRate,
+  formatPercent,
   formatRating,
   formatRevenue,
 } from "~/components/analytics-metrics";
@@ -201,7 +201,7 @@ export default function InstructorAnalytics({
                         {formatRevenue(course.revenue)}
                       </td>
                       <td className={numberCell}>
-                        {formatCompletionRate(course.completionRate)}
+                        {formatPercent(course.completionRate)}
                       </td>
                       <td className={numberCell}>
                         {formatRating(course.averageRating)}

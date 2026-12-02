@@ -5,6 +5,8 @@ import {
   countDistinct,
   eq,
   gte,
+  max,
+  sql,
   sum,
   type AnyColumn,
   type SQL,
@@ -19,6 +21,8 @@ import {
   lessons,
   modules,
   purchases,
+  quizAttempts,
+  quizzes,
 } from "~/db/schema";
 import {
   ANALYTICS_RANGE_DAYS,
@@ -27,7 +31,8 @@ import {
 
 // ─── Analytics Service ───
 // Instructor analytics: headline metrics per course and totalled across courses,
-// and per-course detail (the same headline metrics plus lesson drop-off).
+// and per-course detail (the same headline metrics, lesson drop-off and quiz
+// stats).
 // Queries are grouped — one query per metric, never one per course, lesson or
 // student.
 // Each metric is its own query because joining several fact tables in one
@@ -43,9 +48,9 @@ function getRangeStart(range: AnalyticsRange, now: Date): string | null {
   return days === null ? null : new Date(now.getTime() - days * DAY_MS).toISOString();
 }
 
-/** The cohort is the enrollments in range; null when it is empty. */
-function ratio(completed: number, cohortSize: number): number | null {
-  return cohortSize === 0 ? null : completed / cohortSize;
+/** Share of `whole` that is `part`, 0–1; null when `whole` is empty. */
+function ratio(part: number, whole: number): number | null {
+  return whole === 0 ? null : part / whole;
 }
 
 /** Null when there is nothing to average. */
@@ -73,9 +78,9 @@ export function getInstructorOverview(
 }
 
 /**
- * One course's headline metrics (the same definitions as the overview) and
- * lesson drop-off: per lesson, in module-then-lesson order, how many of the
- * in-range cohort completed it.
+ * One course's headline metrics (the same definitions as the overview),
+ * lesson drop-off — per lesson, in module-then-lesson order, how many of the
+ * in-range cohort completed it — and per-quiz stats.
  */
 export function getCourseAnalytics(
   courseId: number,
@@ -138,7 +143,75 @@ export function getCourseAnalytics(
     };
   });
 
-  return { metrics, dropOff };
+  return { metrics, dropOff, quizzes: getQuizStats(courseId, range, now) };
+}
+
+/**
+ * Per quiz, in lesson order: from attempts made in range, each student's best
+ * attempt. Students attempted counts them; pass rate is the share whose best
+ * attempt passed; average best score is the mean of those best scores.
+ */
+function getQuizStats(courseId: number, range: AnalyticsRange, now: Date) {
+  const quizRows = db
+    .select({
+      quizId: quizzes.id,
+      title: quizzes.title,
+      lessonId: lessons.id,
+      lessonTitle: lessons.title,
+    })
+    .from(quizzes)
+    .innerJoin(lessons, eq(lessons.id, quizzes.lessonId))
+    .innerJoin(modules, eq(modules.id, lessons.moduleId))
+    .where(eq(modules.courseId, courseId))
+    .orderBy(asc(modules.position), asc(lessons.position), asc(quizzes.id))
+    .all();
+
+  // One row per quiz per student. Uses "any in-range attempt passed" as "best
+  // attempt passed": equal as long as a higher score never fails where a lower
+  // one passed, which holds while the pass mark is a fixed score threshold.
+  const bestAttempts = db
+    .select({
+      quizId: quizAttempts.quizId,
+      bestScore: max(quizAttempts.score).as("best_score"),
+      passed: max(quizAttempts.passed).as("passed"),
+    })
+    .from(quizAttempts)
+    .innerJoin(quizzes, eq(quizzes.id, quizAttempts.quizId))
+    .innerJoin(lessons, eq(lessons.id, quizzes.lessonId))
+    .innerJoin(modules, eq(modules.id, lessons.moduleId))
+    .where(
+      and(
+        eq(modules.courseId, courseId),
+        inRange(quizAttempts.attemptedAt, getRangeStart(range, now))
+      )
+    )
+    .groupBy(quizAttempts.quizId, quizAttempts.userId)
+    .as("best_attempts");
+
+  const statRows = db
+    .select({
+      quizId: bestAttempts.quizId,
+      studentsAttempted: count(),
+      passedCount: sql<number>`sum(${bestAttempts.passed})`.mapWith(Number),
+      bestScoreSum: sql<number>`sum(${bestAttempts.bestScore})`.mapWith(Number),
+    })
+    .from(bestAttempts)
+    .groupBy(bestAttempts.quizId)
+    .all();
+
+  const statsByQuiz = new Map(statRows.map((r) => [r.quizId, r]));
+
+  return quizRows.map((quiz) => {
+    const stats = statsByQuiz.get(quiz.quizId);
+    const studentsAttempted = stats?.studentsAttempted ?? 0;
+    return {
+      ...quiz,
+      studentsAttempted,
+      // 0–1; null when nobody attempted the quiz in range.
+      passRate: ratio(stats?.passedCount ?? 0, studentsAttempted),
+      averageBestScore: average(stats?.bestScoreSum ?? 0, studentsAttempted),
+    };
+  });
 }
 
 /**
@@ -249,3 +322,5 @@ function getHeadlineMetrics(
 export type HeadlineMetrics = ReturnType<typeof getHeadlineMetrics>["totals"];
 
 export type LessonDropOff = ReturnType<typeof getCourseAnalytics>["dropOff"][number];
+
+export type QuizStats = ReturnType<typeof getCourseAnalytics>["quizzes"][number];
