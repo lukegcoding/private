@@ -12,6 +12,7 @@ import {
   QuestionType,
   TeamMemberRole,
 } from "../app/db/schema";
+import { calculatePppPrice, getDiscountForCountry } from "../app/lib/ppp";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,10 +26,27 @@ const db = drizzle(sqlite, { schema });
 
 // ─── Helpers ───
 
+// Accepts fractional days, so generated activity can land at any time of day.
 function daysAgo(n: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - n);
-  return d.toISOString();
+  return new Date(Date.now() - n * 86_400_000).toISOString();
+}
+
+// Deterministic PRNG (mulberry32) so every reseed produces the same data.
+function createRandom(seed: number) {
+  let a = seed;
+  const next = () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return {
+    next,
+    between: (min: number, max: number) => min + next() * (max - min),
+    chance: (p: number) => next() < p,
+    pick: <T>(items: readonly T[]): T =>
+      items[Math.floor(next() * items.length)],
+  };
 }
 
 function slugify(title: string): string {
@@ -82,7 +100,7 @@ async function seed() {
       email: "alex.rivera@ralph.dev",
       role: UserRole.Admin,
       avatarUrl: "https://api.dicebear.com/9.x/avataaars/svg?seed=alex",
-      createdAt: daysAgo(120),
+      createdAt: daysAgo(135),
     })
     .returning()
     .all();
@@ -95,7 +113,7 @@ async function seed() {
       role: UserRole.Instructor,
       avatarUrl: "https://api.dicebear.com/9.x/avataaars/svg?seed=sarah",
       bio: "Senior TypeScript engineer with 10 years of experience building large-scale web applications. Previously at Stripe and Vercel. Passionate about type safety and developer tooling.",
-      createdAt: daysAgo(100),
+      createdAt: daysAgo(130),
     })
     .returning()
     .all();
@@ -108,7 +126,7 @@ async function seed() {
       role: UserRole.Instructor,
       avatarUrl: "https://api.dicebear.com/9.x/avataaars/svg?seed=marcus",
       bio: "Full-stack developer and API architect specializing in Node.js and cloud infrastructure. Has built and scaled APIs serving millions of requests daily. Conference speaker and open-source contributor.",
-      createdAt: daysAgo(95),
+      createdAt: daysAgo(125),
     })
     .returning()
     .all();
@@ -233,7 +251,7 @@ By the end of this course, you'll understand why TypeScript has become the defau
       status: CourseStatus.Published,
       coverImageUrl: "/images/course-typescript.svg",
       price: 4999,
-      createdAt: daysAgo(90),
+      createdAt: daysAgo(125),
       updatedAt: daysAgo(10),
     })
     .returning()
@@ -614,7 +632,7 @@ Practice by converting an existing JavaScript project to TypeScript. Start with 
         courseId: course1.id,
         title: modData.title,
         position: mi + 1,
-        createdAt: daysAgo(90 - mi),
+        createdAt: daysAgo(125 - mi),
       })
       .returning()
       .all();
@@ -633,7 +651,7 @@ Practice by converting an existing JavaScript project to TypeScript. Start with 
             null,
           position: li + 1,
           durationMinutes: lessonData.duration,
-          createdAt: daysAgo(90 - mi),
+          createdAt: daysAgo(125 - mi),
         })
         .returning()
         .all();
@@ -694,7 +712,7 @@ Every lesson is focused and practical. No 45-minute lectures where 40 minutes ar
       status: CourseStatus.Published,
       coverImageUrl: "/images/course-nodejs.svg",
       price: 5999,
-      createdAt: daysAgo(75),
+      createdAt: daysAgo(120),
       updatedAt: daysAgo(5),
     })
     .returning()
@@ -1115,7 +1133,7 @@ You've completed the Building REST APIs course. You now have the skills to build
         courseId: course2.id,
         title: modData.title,
         position: mi + 1,
-        createdAt: daysAgo(75 - mi),
+        createdAt: daysAgo(120 - mi),
       })
       .returning()
       .all();
@@ -1134,7 +1152,7 @@ You've completed the Building REST APIs course. You now have the skills to build
             null,
           position: li + 1,
           durationMinutes: lessonData.duration,
-          createdAt: daysAgo(75 - mi),
+          createdAt: daysAgo(120 - mi),
         })
         .returning()
         .all();
@@ -1913,18 +1931,388 @@ You've completed the Building REST APIs course. You now have the skills to build
     `Created 1 team with Bossy McBossface as admin, 1 team purchase, and ${seededCoupons.length} coupons (2 redeemed, 3 available).`
   );
 
+  // ─── Analytics Cohort ───
+  // A larger, generated set of students so the instructor analytics dashboard
+  // has meaningful numbers for every range (7d, 30d, 90d, all time). Activity
+  // is spread over the last ~120 days. A seeded PRNG keeps reseeds identical.
+  //
+  // Each enrollment gets a pace (lessons per day) and an intended stopping
+  // point that skews early, so lesson completions tail off through the course
+  // and the drop-off chart has a visible curve. Students who finish every
+  // lesson get a completed enrollment. Quiz attempts happen when a student
+  // reaches the quiz's lesson; some fail and retake.
+
+  const random = createRandom(20261202);
+
+  const analyticsCourses = [
+    {
+      course: course1,
+      lessonIds: course1LessonIds,
+      quizzes: [
+        {
+          quiz: quiz1,
+          optionIds: quiz1OptionIds,
+          passRate: 0.7,
+        },
+        {
+          quiz: quiz2,
+          optionIds: quiz2OptionIds,
+          passRate: 0.5,
+        },
+      ],
+    },
+    {
+      course: course2,
+      lessonIds: course2LessonIds,
+      quizzes: [
+        {
+          quiz: quiz3,
+          optionIds: quiz3OptionIds,
+          passRate: 0.6,
+        },
+      ],
+    },
+  ];
+  type AnalyticsCourse = (typeof analyticsCourses)[number];
+
+  // Weighted towards full-price countries; the rest get PPP pricing.
+  const countryPool = [
+    "US",
+    "US",
+    "US",
+    "US",
+    "US",
+    "GB",
+    "DE",
+    "CA",
+    "IN",
+    "IN",
+    "BR",
+    "NG",
+    "PH",
+    "MX",
+    "PL",
+    "ID",
+  ];
+
+  const analyticsStudentNames = [
+    "Noah Bennett",
+    "Ava Robinson",
+    "Mateo Silva",
+    "Isabella Rossi",
+    "Ethan Clarke",
+    "Mia Kowalski",
+    "Lucas Oliveira",
+    "Amelia Hughes",
+    "Arjun Mehta",
+    "Chloe Dubois",
+    "Kwame Mensah",
+    "Grace Okafor",
+    "Daniel Kim",
+    "Hannah Schmidt",
+    "Diego Hernandez",
+    "Zoe Anderson",
+    "Ravi Patel",
+    "Lily Nguyen",
+    "Samuel Adeyemi",
+    "Ella Fischer",
+    "Gabriel Santos",
+    "Nora Lindqvist",
+    "Ryan O'Connor",
+    "Maya Cohen",
+    "Tomasz Nowak",
+    "Aisha Bello",
+    "Leo Moreau",
+    "Ines Garcia",
+    "Kenji Watanabe",
+    "Freya Jensen",
+    "Carlos Reyes",
+    "Priya Iyer",
+  ];
+
+  function createStudent(name: string, joinedDaysAgo: number) {
+    const handle = name.toLowerCase().replace(/[^a-z]+/g, ".");
+    const [user] = db
+      .insert(schema.users)
+      .values({
+        name,
+        email: `${handle}@student.dev`,
+        role: UserRole.Student,
+        avatarUrl: `https://api.dicebear.com/9.x/avataaars/svg?seed=${handle}`,
+        createdAt: daysAgo(joinedDaysAgo),
+      })
+      .returning()
+      .all();
+    return user;
+  }
+
+  const analyticsCounts = {
+    students: 0,
+    enrollments: 0,
+    completedEnrollments: 0,
+    purchases: 0,
+    pppPurchases: 0,
+    lessonCompletions: 0,
+    quizAttempts: 0,
+    ratings: 0,
+  };
+
+  function attemptQuiz(
+    userId: number,
+    quiz: AnalyticsCourse["quizzes"][number],
+    passed: boolean,
+    attemptDaysAgo: number
+  ) {
+    const questionCount = new Set(quiz.optionIds.map((o) => o.questionId)).size;
+    const allCorrect = Array.from({ length: questionCount }, (_, i) => i);
+    // A failing attempt gets fewer than 70% of the questions right.
+    const maxCorrectWhenFailing = Math.ceil(questionCount * 0.7) - 1;
+    const correctCount = Math.floor(
+      random.next() * (maxCorrectWhenFailing + 1)
+    );
+    const correct = passed ? allCorrect : allCorrect.slice(0, correctCount);
+    recordQuizAttempt(
+      userId,
+      quiz.quiz.id,
+      quiz.optionIds,
+      correct,
+      attemptDaysAgo
+    );
+    analyticsCounts.quizAttempts++;
+  }
+
+  // Enrolls a student and simulates their progress up to now.
+  function simulateEnrollment(
+    userId: number,
+    { course, lessonIds, quizzes }: AnalyticsCourse,
+    enrolledDaysAgo: number,
+    options: { pace?: number; finishes?: boolean } = {}
+  ) {
+    const lessonCount = lessonIds.length;
+    const pace = options.pace ?? random.between(0.4, 2.5);
+    // Where the student intends to stop: a quarter finish, the rest skew early.
+    const finishes = options.finishes ?? random.chance(0.25);
+    const intended = finishes
+      ? lessonCount
+      : Math.floor(lessonCount * Math.pow(random.next(), 1.6));
+    // Recent enrollees haven't had time to get far yet.
+    const reachable = Math.floor(enrolledDaysAgo * pace);
+    const completedLessons = Math.min(intended, reachable, lessonCount);
+
+    // Lesson j is completed (j + 0.5..1) / pace days after enrolling, which is
+    // strictly increasing in j and never later than now.
+    const completedDaysAgo = (j: number) =>
+      enrolledDaysAgo - (j + 0.5 + random.next() * 0.5) / pace;
+
+    const lessonTimes: number[] = [];
+    for (let j = 0; j < completedLessons; j++) {
+      const when = completedDaysAgo(j);
+      lessonTimes.push(when);
+      markComplete(userId, lessonIds[j], when);
+      analyticsCounts.lessonCompletions++;
+    }
+    if (
+      completedLessons < lessonCount &&
+      completedLessons > 0 &&
+      random.chance(0.5)
+    ) {
+      markInProgress(userId, lessonIds[completedLessons]);
+    }
+
+    const completed = completedLessons === lessonCount;
+    db.insert(schema.enrollments)
+      .values({
+        userId,
+        courseId: course.id,
+        enrolledAt: daysAgo(enrolledDaysAgo),
+        completedAt: completed ? daysAgo(lessonTimes[lessonCount - 1]) : null,
+      })
+      .run();
+    analyticsCounts.enrollments++;
+    if (completed) analyticsCounts.completedEnrollments++;
+
+    for (const quiz of quizzes) {
+      const quizLessonIndex = lessonIds.indexOf(quiz.quiz.lessonId);
+      if (completedLessons <= quizLessonIndex) continue;
+      const firstAttemptAt = Math.max(lessonTimes[quizLessonIndex] - 0.01, 0);
+      const passedFirst = random.chance(quiz.passRate);
+      attemptQuiz(userId, quiz, passedFirst, firstAttemptAt);
+      if (!passedFirst && random.chance(0.6)) {
+        const retakeAt = Math.max(
+          firstAttemptAt - random.between(0.02, 0.5),
+          0
+        );
+        attemptQuiz(userId, quiz, random.chance(0.8), retakeAt);
+      }
+    }
+
+    if (completedLessons >= 3 && random.chance(0.45)) {
+      const ratedAt = lessonTimes[completedLessons - 1];
+      db.insert(schema.courseRatings)
+        .values({
+          userId,
+          courseId: course.id,
+          rating: random.pick([5, 5, 5, 4, 4, 4, 3, 2]),
+          createdAt: daysAgo(ratedAt),
+          updatedAt: daysAgo(ratedAt),
+        })
+        .run();
+      analyticsCounts.ratings++;
+    }
+  }
+
+  function recordPurchase(
+    userId: number,
+    course: AnalyticsCourse["course"],
+    country: string,
+    purchasedDaysAgo: number
+  ) {
+    db.insert(schema.purchases)
+      .values({
+        userId,
+        courseId: course.id,
+        amountPaid: calculatePppPrice(course.price, country),
+        country,
+        createdAt: daysAgo(purchasedDaysAgo),
+      })
+      .run();
+    analyticsCounts.purchases++;
+    if (getDiscountForCountry(country) > 0) analyticsCounts.pppPurchases++;
+  }
+
+  // Enrollment dates are bucketed so every range has data.
+  const enrollmentBuckets = [
+    { fromDaysAgo: 0.5, toDaysAgo: 7, students: 6 },
+    { fromDaysAgo: 7, toDaysAgo: 30, students: 9 },
+    { fromDaysAgo: 30, toDaysAgo: 90, students: 11 },
+    { fromDaysAgo: 90, toDaysAgo: 118, students: 6 },
+  ];
+  const firstEnrollmentDays = enrollmentBuckets.flatMap(
+    ({ fromDaysAgo, toDaysAgo, students }) =>
+      Array.from({ length: students }, () =>
+        random.between(fromDaysAgo, toDaysAgo)
+      )
+  );
+
+  analyticsStudentNames.forEach((name, i) => {
+    const firstEnrolledDaysAgo = firstEnrollmentDays[i];
+    const student = createStudent(
+      name,
+      firstEnrolledDaysAgo + random.between(0, 3)
+    );
+    analyticsCounts.students++;
+    const country = random.pick(countryPool);
+
+    // The first two students binge-finish a course inside the last week, so
+    // the 7-day range always has completions and quiz attempts.
+    if (i < 2) {
+      const binged = analyticsCourses[i];
+      const enrolledDaysAgo = 6.5 - i * 0.5;
+      simulateEnrollment(student.id, binged, enrolledDaysAgo, {
+        pace: 5,
+        finishes: true,
+      });
+      recordPurchase(student.id, binged.course, country, enrolledDaysAgo);
+      return;
+    }
+
+    const roll = random.next();
+    const courseIndices = roll < 0.45 ? [0] : roll < 0.8 ? [1] : [0, 1];
+    let enrolledDaysAgo = firstEnrolledDaysAgo;
+    for (const courseIndex of courseIndices) {
+      const target = analyticsCourses[courseIndex];
+      simulateEnrollment(student.id, target, enrolledDaysAgo);
+      recordPurchase(student.id, target.course, country, enrolledDaysAgo);
+      // A second course is bought a little later.
+      enrolledDaysAgo = Math.max(enrolledDaysAgo - random.between(2, 15), 0.3);
+    }
+  });
+
+  // A second team: Hiroshi buys 6 seats of course 1 at full price; 4 are redeemed.
+  // Redeemed seats enroll without a purchase of their own.
+  const teamLead = createStudent("Hiroshi Tanaka", 28);
+  analyticsCounts.students++;
+  const [team2] = db
+    .insert(schema.teams)
+    .values({ createdAt: daysAgo(24) })
+    .returning()
+    .all();
+  db.insert(schema.teamMembers)
+    .values({
+      teamId: team2.id,
+      userId: teamLead.id,
+      role: TeamMemberRole.Admin,
+      createdAt: daysAgo(24),
+    })
+    .run();
+
+  const team2Seats = 6;
+  const [team2Purchase] = db
+    .insert(schema.purchases)
+    .values({
+      userId: teamLead.id,
+      courseId: course1.id,
+      amountPaid: course1.price * team2Seats,
+      country: "CA",
+      createdAt: daysAgo(24),
+    })
+    .returning()
+    .all();
+  analyticsCounts.purchases++;
+
+  const team2Coupons = db
+    .insert(schema.coupons)
+    .values(
+      Array.from({ length: team2Seats }, (_, i) => ({
+        teamId: team2.id,
+        courseId: course1.id,
+        code: `TEAM-TS-${String.fromCharCode(65 + i)}${7310 + i * 17}`,
+        purchaseId: team2Purchase.id,
+        createdAt: daysAgo(24),
+      }))
+    )
+    .returning()
+    .all();
+
+  const seatHolders = [
+    { name: "Owen Mitchell", redeemedDaysAgo: 21 },
+    { name: "Sofia Laurent", redeemedDaysAgo: 15 },
+    { name: "Ben Carter", redeemedDaysAgo: 9 },
+    { name: "Julia Novak", redeemedDaysAgo: 4 },
+  ];
+  seatHolders.forEach(({ name, redeemedDaysAgo }, i) => {
+    const seatHolder = createStudent(name, redeemedDaysAgo + 1);
+    analyticsCounts.students++;
+    db.update(schema.coupons)
+      .set({
+        redeemedByUserId: seatHolder.id,
+        redeemedAt: daysAgo(redeemedDaysAgo),
+      })
+      .where(eq(schema.coupons.id, team2Coupons[i].id))
+      .run();
+    simulateEnrollment(seatHolder.id, analyticsCourses[0], redeemedDaysAgo);
+  });
+
+  console.log(
+    `Created analytics cohort: ${analyticsCounts.students} students, ${analyticsCounts.enrollments} enrollments (${analyticsCounts.completedEnrollments} completed), ${analyticsCounts.purchases} purchases (${analyticsCounts.pppPurchases} PPP, 1 team of ${team2Seats} seats with ${seatHolders.length} redeemed), ${analyticsCounts.lessonCompletions} lesson completions, ${analyticsCounts.quizAttempts} quiz attempts, ${analyticsCounts.ratings} ratings.`
+  );
+
   console.log("\n✓ Seed complete!");
-  console.log("  Users: 9 (1 admin, 2 instructors, 6 students)");
+  console.log(
+    `  Users: ${9 + analyticsCounts.students} (1 admin, 2 instructors, ${6 + analyticsCounts.students} students)`
+  );
   console.log("  Categories: 5");
   console.log(
     `  Courses: 2 (${course1LessonIds.length} + ${course2LessonIds.length} lessons)`
   );
   console.log("  Quizzes: 3");
-  console.log("  Enrollments: 7");
-  console.log("  Course ratings: 6");
+  console.log(`  Enrollments: ${7 + analyticsCounts.enrollments}`);
+  console.log(`  Course ratings: ${6 + analyticsCounts.ratings}`);
   console.log("  Lesson comments: 15 (4 questions awaiting an answer)");
-  console.log("  Purchases: 6 (5 individual + 1 team)");
-  console.log("  Teams: 1 (with 5 coupons)");
+  console.log(
+    `  Purchases: ${6 + analyticsCounts.purchases} (${4 + analyticsCounts.purchases} individual + 2 team)`
+  );
+  console.log("  Teams: 2 (5 + 6 coupons)");
 }
 
 seed().catch(console.error);
