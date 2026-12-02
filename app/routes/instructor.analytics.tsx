@@ -3,15 +3,13 @@ import type { Route } from "./+types/instructor.analytics";
 import { AlertTriangle, BarChart3 } from "lucide-react";
 import { requireInstructorOrAdmin } from "~/lib/access.server";
 import {
-  ANALYTICS_RANGES,
-  ANALYTICS_RANGE_LABELS,
   parseAnalyticsRange,
   type AnalyticsRange,
 } from "~/lib/analytics-range";
 import { getInstructorOverview } from "~/services/analyticsService";
 import { getUsersByRole } from "~/services/userService";
 import { UserRole } from "~/db/schema";
-import { Card, CardContent, CardHeader, CardTitle } from "~/components/ui/card";
+import { Card, CardContent } from "~/components/ui/card";
 import { Button } from "~/components/ui/button";
 import {
   Select,
@@ -21,6 +19,13 @@ import {
   SelectValue,
 } from "~/components/ui/select";
 import { CourseStatusBadge } from "~/components/course-status-badge";
+import {
+  MetricTiles,
+  RangePicker,
+  formatCompletionRate,
+  formatRating,
+  formatRevenue,
+} from "~/components/analytics-metrics";
 
 export function meta() {
   return [
@@ -63,27 +68,6 @@ function overviewSearch(range: AnalyticsRange, instructorId: number | null) {
   return `?${params}`;
 }
 
-const usdFormatter = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-});
-
-function formatRevenue(cents: number) {
-  return usdFormatter.format(cents / 100);
-}
-
-function formatCompletionRate(rate: number | null) {
-  return rate === null ? "—" : `${Math.round(rate * 100)}%`;
-}
-
-function formatRating(rating: number | null) {
-  return rating === null ? "—" : rating.toFixed(1);
-}
-
-function pluralizeRatings(count: number) {
-  return `${count} ${count === 1 ? "rating" : "ratings"}`;
-}
-
 const ALL_INSTRUCTORS = "all";
 
 function InstructorPicker({
@@ -122,58 +106,6 @@ function InstructorPicker({
   );
 }
 
-function RangePicker({
-  current,
-  instructorId,
-}: {
-  current: AnalyticsRange;
-  instructorId: number | null;
-}) {
-  return (
-    <div className="flex flex-wrap gap-2" role="group" aria-label="Time range">
-      {ANALYTICS_RANGES.map((range) => (
-        <Link
-          key={range}
-          to={overviewSearch(range, instructorId)}
-          preventScrollReset
-        >
-          <Button
-            size="sm"
-            variant={range === current ? "default" : "outline"}
-            aria-pressed={range === current}
-          >
-            {ANALYTICS_RANGE_LABELS[range]}
-          </Button>
-        </Link>
-      ))}
-    </div>
-  );
-}
-
-function MetricTile({
-  title,
-  value,
-  caption,
-}: {
-  title: string;
-  value: string;
-  caption: string;
-}) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-sm font-medium text-muted-foreground">
-          {title}
-        </CardTitle>
-      </CardHeader>
-      <CardContent>
-        <p className="text-3xl font-bold tabular-nums">{value}</p>
-        <p className="mt-1 text-xs text-muted-foreground">{caption}</p>
-      </CardContent>
-    </Card>
-  );
-}
-
 const headerCell =
   "px-4 py-3 text-xs font-medium uppercase tracking-wider text-muted-foreground";
 const numberCell = "px-4 py-3 text-right text-sm tabular-nums";
@@ -182,7 +114,6 @@ export default function InstructorAnalytics({
   loaderData,
 }: Route.ComponentProps) {
   const { range, overview, isAdmin, instructorId, instructors } = loaderData;
-  const rangeLabel = ANALYTICS_RANGE_LABELS[range];
 
   return (
     <div className="mx-auto max-w-7xl p-6 lg:p-8">
@@ -211,32 +142,14 @@ export default function InstructorAnalytics({
               range={range}
             />
           )}
-          <RangePicker current={range} instructorId={instructorId} />
+          <RangePicker
+            current={range}
+            searchFor={(r) => overviewSearch(r, instructorId)}
+          />
         </div>
       </div>
 
-      <div className="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <MetricTile
-          title="New enrollments"
-          value={String(overview.totals.newEnrollments)}
-          caption={rangeLabel}
-        />
-        <MetricTile
-          title="Revenue"
-          value={formatRevenue(overview.totals.revenue)}
-          caption={rangeLabel}
-        />
-        <MetricTile
-          title="Completion rate"
-          value={formatCompletionRate(overview.totals.completionRate)}
-          caption={`Of students enrolled · ${rangeLabel}`}
-        />
-        <MetricTile
-          title="Average rating"
-          value={formatRating(overview.totals.averageRating)}
-          caption={`${pluralizeRatings(overview.totals.ratingCount)} · all time`}
-        />
-      </div>
+      <MetricTiles metrics={overview.totals} range={range} />
 
       {overview.courses.length === 0 ? (
         <Card>

@@ -1,14 +1,35 @@
-import { and, asc, count, eq, gte, sum, type AnyColumn, type SQL } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  countDistinct,
+  eq,
+  gte,
+  sum,
+  type AnyColumn,
+  type SQL,
+} from "drizzle-orm";
 import { db } from "~/db";
-import { courseRatings, courses, enrollments, purchases } from "~/db/schema";
+import {
+  courseRatings,
+  courses,
+  enrollments,
+  lessonProgress,
+  LessonProgressStatus,
+  lessons,
+  modules,
+  purchases,
+} from "~/db/schema";
 import {
   ANALYTICS_RANGE_DAYS,
   type AnalyticsRange,
 } from "~/lib/analytics-range";
 
 // ─── Analytics Service ───
-// Instructor analytics: headline metrics per course and totalled across courses.
-// Queries are grouped — one query per metric, never one per course or student.
+// Instructor analytics: headline metrics per course and totalled across courses,
+// and per-course detail (the same headline metrics plus lesson drop-off).
+// Queries are grouped — one query per metric, never one per course, lesson or
+// student.
 // Each metric is its own query because joining several fact tables in one
 // query would multiply rows.
 // `now` is injected so range boundaries are deterministic in tests.
@@ -48,6 +69,87 @@ export function getInstructorOverview(
   range: AnalyticsRange,
   now: Date
 ) {
+  return getHeadlineMetrics(instructorFilter(instructorId), range, now);
+}
+
+/**
+ * One course's headline metrics (the same definitions as the overview) and
+ * lesson drop-off: per lesson, in module-then-lesson order, how many of the
+ * in-range cohort completed it.
+ */
+export function getCourseAnalytics(
+  courseId: number,
+  range: AnalyticsRange,
+  now: Date
+) {
+  // Scoped to one course, the totals are that course's metrics.
+  const { totals: metrics } = getHeadlineMetrics(
+    eq(courses.id, courseId),
+    range,
+    now
+  );
+
+  const lessonRows = db
+    .select({ lessonId: lessons.id, title: lessons.title })
+    .from(lessons)
+    .innerJoin(modules, eq(modules.id, lessons.moduleId))
+    .where(eq(modules.courseId, courseId))
+    .orderBy(asc(modules.position), asc(lessons.position))
+    .all();
+
+  // Completions by the cohort — the same in-range enrollments as completion
+  // rate. Distinct so duplicate progress rows can't count a student twice.
+  const completionRows = db
+    .select({
+      lessonId: lessonProgress.lessonId,
+      completedCount: countDistinct(lessonProgress.userId),
+    })
+    .from(lessonProgress)
+    .innerJoin(lessons, eq(lessons.id, lessonProgress.lessonId))
+    .innerJoin(modules, eq(modules.id, lessons.moduleId))
+    .innerJoin(
+      enrollments,
+      and(
+        eq(enrollments.userId, lessonProgress.userId),
+        eq(enrollments.courseId, modules.courseId)
+      )
+    )
+    .where(
+      and(
+        eq(modules.courseId, courseId),
+        eq(lessonProgress.status, LessonProgressStatus.Completed),
+        inRange(enrollments.enrolledAt, getRangeStart(range, now))
+      )
+    )
+    .groupBy(lessonProgress.lessonId)
+    .all();
+
+  const completedByLesson = new Map(
+    completionRows.map((r) => [r.lessonId, r.completedCount])
+  );
+
+  const dropOff = lessonRows.map((lesson) => {
+    const completedCount = completedByLesson.get(lesson.lessonId) ?? 0;
+    return {
+      ...lesson,
+      completedCount,
+      // 0–1 like completionRate; null when the cohort is empty.
+      completionRate: ratio(completedCount, metrics.newEnrollments),
+    };
+  });
+
+  return { metrics, dropOff };
+}
+
+/**
+ * Headline metrics per course and totalled, for the courses `scope` selects.
+ * `scope` filters queries joined to `courses`; undefined means every course.
+ */
+function getHeadlineMetrics(
+  scope: SQL | undefined,
+  range: AnalyticsRange,
+  now: Date
+) {
   const rangeStart = getRangeStart(range, now);
 
   const courseRows = db
@@ -57,7 +159,7 @@ export function getInstructorOverview(
       status: courses.status,
     })
     .from(courses)
-    .where(instructorFilter(instructorId))
+    .where(scope)
     .orderBy(asc(courses.title))
     .all();
 
@@ -71,7 +173,7 @@ export function getInstructorOverview(
     .innerJoin(courses, eq(courses.id, enrollments.courseId))
     .where(
       and(
-        instructorFilter(instructorId),
+        scope,
         inRange(enrollments.enrolledAt, rangeStart)
       )
     )
@@ -89,7 +191,7 @@ export function getInstructorOverview(
     .innerJoin(courses, eq(courses.id, purchases.courseId))
     .where(
       and(
-        instructorFilter(instructorId),
+        scope,
         inRange(purchases.createdAt, rangeStart)
       )
     )
@@ -106,7 +208,7 @@ export function getInstructorOverview(
     })
     .from(courseRatings)
     .innerJoin(courses, eq(courses.id, courseRatings.courseId))
-    .where(instructorFilter(instructorId))
+    .where(scope)
     .groupBy(courseRatings.courseId)
     .all();
 
@@ -143,3 +245,7 @@ export function getInstructorOverview(
 
   return { totals, courses: rows };
 }
+
+export type HeadlineMetrics = ReturnType<typeof getHeadlineMetrics>["totals"];
+
+export type LessonDropOff = ReturnType<typeof getCourseAnalytics>["dropOff"][number];

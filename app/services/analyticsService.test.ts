@@ -12,7 +12,7 @@ vi.mock("~/db", () => ({
 }));
 
 // Import after mock so the module picks up our test db
-import { getInstructorOverview } from "./analyticsService";
+import { getCourseAnalytics, getInstructorOverview } from "./analyticsService";
 
 const NOW = new Date("2026-06-30T12:00:00.000Z");
 
@@ -84,6 +84,34 @@ function purchase(courseId: number, amountPaid: number, createdAt: string) {
     .values({ userId: buyer.id, courseId, amountPaid, createdAt })
     .returning()
     .get();
+}
+
+function addModule(courseId: number, title: string, position: number) {
+  return testDb
+    .insert(schema.modules)
+    .values({ courseId, title, position })
+    .returning()
+    .get();
+}
+
+function addLesson(moduleId: number, title: string, position: number) {
+  return testDb
+    .insert(schema.lessons)
+    .values({ moduleId, title, position })
+    .returning()
+    .get();
+}
+
+function completeLesson(userId: number, lessonId: number) {
+  testDb
+    .insert(schema.lessonProgress)
+    .values({
+      userId,
+      lessonId,
+      status: schema.LessonProgressStatus.Completed,
+      completedAt: daysAgo(1),
+    })
+    .run();
 }
 
 describe("analyticsService", () => {
@@ -312,6 +340,87 @@ describe("analyticsService", () => {
         expect(overview.totals.averageRating).toBe(2.75);
         expect(overview.totals.ratingCount).toBe(4);
       });
+    });
+  });
+
+  describe("getCourseAnalytics", () => {
+    it("reports the headline metrics for one course only", () => {
+      const other = createCourse("Other Course", base.instructor.id);
+      enroll(base.course.id, daysAgo(3), daysAgo(1));
+      enroll(base.course.id, daysAgo(3));
+      enroll(base.course.id, daysAgo(60), daysAgo(1)); // outside the range
+      enroll(other.id, daysAgo(3), daysAgo(1));
+      purchase(base.course.id, 2000, daysAgo(2));
+      purchase(base.course.id, 9999, daysAgo(45)); // outside the range
+      purchase(other.id, 5000, daysAgo(2));
+      rate(base.course.id, 5, daysAgo(1));
+      rate(base.course.id, 2, daysAgo(400)); // ratings are all time
+      rate(other.id, 1, daysAgo(1));
+
+      const analytics = getCourseAnalytics(base.course.id, "30d", NOW);
+
+      expect(analytics.metrics).toEqual({
+        newEnrollments: 2,
+        revenue: 2000,
+        completionRate: 0.5,
+        averageRating: 3.5,
+        ratingCount: 2,
+      });
+    });
+    it("lists every lesson ordered by module position, then lesson position", () => {
+      // Inserted out of order so ids disagree with positions.
+      const second = addModule(base.course.id, "Second module", 2);
+      const first = addModule(base.course.id, "First module", 1);
+      const s2 = addLesson(second.id, "S2", 2);
+      const s1 = addLesson(second.id, "S1", 1);
+      const f2 = addLesson(first.id, "F2", 2);
+      const f1 = addLesson(first.id, "F1", 1);
+      const otherCourse = createCourse("Other Course", base.instructor.id);
+      addLesson(addModule(otherCourse.id, "Elsewhere", 1).id, "Not ours", 1);
+      const student = enroll(base.course.id, daysAgo(3));
+      completeLesson(student.id, f1.id);
+
+      const { dropOff } = getCourseAnalytics(base.course.id, "30d", NOW);
+
+      expect(dropOff).toEqual([
+        { lessonId: f1.id, title: "F1", completedCount: 1, completionRate: 1 },
+        { lessonId: f2.id, title: "F2", completedCount: 0, completionRate: 0 },
+        { lessonId: s1.id, title: "S1", completedCount: 0, completionRate: 0 },
+        { lessonId: s2.id, title: "S2", completedCount: 0, completionRate: 0 },
+      ]);
+    });
+    it("counts lesson completions only for the cohort enrolled in range", () => {
+      const lesson = addLesson(addModule(base.course.id, "Module", 1).id, "Intro", 1);
+      const cohort = [
+        enroll(base.course.id, daysAgo(2)),
+        enroll(base.course.id, daysAgo(5)),
+        enroll(base.course.id, daysAgo(20)),
+        enroll(base.course.id, daysAgo(25)),
+      ];
+      completeLesson(cohort[0].id, lesson.id);
+      // Enrolled before the range: their completion is not counted.
+      const earlier = enroll(base.course.id, daysAgo(90));
+      completeLesson(earlier.id, lesson.id);
+      // Progress without an enrollment in this course is not counted either.
+      completeLesson(createUser().id, lesson.id);
+
+      const { dropOff } = getCourseAnalytics(base.course.id, "30d", NOW);
+
+      expect(dropOff).toEqual([
+        { lessonId: lesson.id, title: "Intro", completedCount: 1, completionRate: 0.25 },
+      ]);
+    });
+
+    it("has no percentage when nobody enrolled in range", () => {
+      const lesson = addLesson(addModule(base.course.id, "Module", 1).id, "Intro", 1);
+      const earlier = enroll(base.course.id, daysAgo(90));
+      completeLesson(earlier.id, lesson.id);
+
+      const { dropOff } = getCourseAnalytics(base.course.id, "30d", NOW);
+
+      expect(dropOff).toEqual([
+        { lessonId: lesson.id, title: "Intro", completedCount: 0, completionRate: null },
+      ]);
     });
   });
 });
