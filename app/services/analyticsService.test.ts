@@ -56,12 +56,34 @@ function createCourse(
     .get();
 }
 
-function enroll(courseId: number, enrolledAt: string) {
+function enroll(
+  courseId: number,
+  enrolledAt: string,
+  completedAt: string | null = null
+) {
   const student = createUser();
   testDb
     .insert(schema.enrollments)
-    .values({ userId: student.id, courseId, enrolledAt })
+    .values({ userId: student.id, courseId, enrolledAt, completedAt })
     .run();
+  return student;
+}
+
+function rate(courseId: number, rating: number, createdAt: string) {
+  const student = createUser();
+  testDb
+    .insert(schema.courseRatings)
+    .values({ userId: student.id, courseId, rating, createdAt, updatedAt: createdAt })
+    .run();
+}
+
+function purchase(courseId: number, amountPaid: number, createdAt: string) {
+  const buyer = createUser();
+  return testDb
+    .insert(schema.purchases)
+    .values({ userId: buyer.id, courseId, amountPaid, createdAt })
+    .returning()
+    .get();
 }
 
 describe("analyticsService", () => {
@@ -79,12 +101,12 @@ describe("analyticsService", () => {
 
       expect(overview.totals.newEnrollments).toBe(2);
       expect(overview.courses).toEqual([
-        {
+        expect.objectContaining({
           courseId: base.course.id,
           title: "Test Course",
           status: schema.CourseStatus.Published,
           newEnrollments: 2,
-        },
+        }),
       ]);
     });
 
@@ -120,6 +142,30 @@ describe("analyticsService", () => {
       expect(overview.totals.newEnrollments).toBe(1);
     });
 
+    it("includes every instructor's courses and metrics when the instructor is null", () => {
+      const otherInstructor = createUser(schema.UserRole.Instructor);
+      const otherCourse = createCourse("Other Course", otherInstructor.id);
+      enroll(otherCourse.id, daysAgo(1), daysAgo(1));
+      enroll(base.course.id, daysAgo(1));
+      purchase(otherCourse.id, 3000, daysAgo(1));
+      purchase(base.course.id, 2000, daysAgo(1));
+      rate(otherCourse.id, 5, daysAgo(1));
+      rate(base.course.id, 3, daysAgo(1));
+
+      const overview = getInstructorOverview(null, "30d", NOW);
+
+      expect(overview.courses.map((c) => c.courseId).sort()).toEqual(
+        [base.course.id, otherCourse.id].sort()
+      );
+      expect(overview.totals).toEqual({
+        newEnrollments: 2,
+        revenue: 5000,
+        completionRate: 0.5,
+        averageRating: 4,
+        ratingCount: 2,
+      });
+    });
+
     it("includes draft and archived courses with zero enrollments", () => {
       const draft = createCourse(
         "Draft Course",
@@ -136,22 +182,136 @@ describe("analyticsService", () => {
 
       expect(overview.courses).toEqual(
         expect.arrayContaining([
-          {
+          expect.objectContaining({
             courseId: draft.id,
             title: "Draft Course",
             status: schema.CourseStatus.Draft,
             newEnrollments: 0,
-          },
-          {
+            revenue: 0,
+          }),
+          expect.objectContaining({
             courseId: archived.id,
             title: "Archived Course",
             status: schema.CourseStatus.Archived,
             newEnrollments: 0,
-          },
+            revenue: 0,
+          }),
         ])
       );
       expect(overview.courses).toHaveLength(3);
       expect(overview.totals.newEnrollments).toBe(0);
+    });
+
+    describe("revenue", () => {
+      it("sums amount paid for purchases in range and excludes older ones", () => {
+        purchase(base.course.id, 4999, daysAgo(1));
+        purchase(base.course.id, 2500, daysAgo(29));
+        purchase(base.course.id, 10000, daysAgo(31));
+
+        const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+        expect(overview.totals.revenue).toBe(7499);
+        expect(overview.courses[0].revenue).toBe(7499);
+      });
+
+      it("counts a team purchase once and adds nothing for redeemed coupon seats", () => {
+        const teamPurchase = purchase(base.course.id, 15000, daysAgo(5));
+        const team = testDb.insert(schema.teams).values({}).returning().get();
+        for (let seat = 0; seat < 3; seat++) {
+          const student = enroll(base.course.id, daysAgo(4));
+          testDb
+            .insert(schema.coupons)
+            .values({
+              teamId: team.id,
+              courseId: base.course.id,
+              code: `SEAT-${seat}`,
+              purchaseId: teamPurchase.id,
+              redeemedByUserId: student.id,
+              redeemedAt: daysAgo(4),
+            })
+            .run();
+        }
+
+        const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+        expect(overview.totals.revenue).toBe(15000);
+        expect(overview.totals.newEnrollments).toBe(3);
+      });
+    });
+
+    describe("completion rate", () => {
+      it("is completed cohort enrollments over cohort size, ignoring enrollments outside the range", () => {
+        enroll(base.course.id, daysAgo(10), daysAgo(2));
+        enroll(base.course.id, daysAgo(10));
+        enroll(base.course.id, daysAgo(10));
+        enroll(base.course.id, daysAgo(10));
+        // Enrolled before the range: excluded even though completed within it.
+        enroll(base.course.id, daysAgo(60), daysAgo(1));
+
+        const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+        expect(overview.courses[0].completionRate).toBe(0.25);
+        expect(overview.totals.completionRate).toBe(0.25);
+      });
+
+      it("is null when nobody enrolled in the range", () => {
+        enroll(base.course.id, daysAgo(60), daysAgo(50));
+
+        const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+        expect(overview.courses[0].completionRate).toBeNull();
+        expect(overview.totals.completionRate).toBeNull();
+      });
+
+      it("totals across courses by pooling cohorts, not averaging course rates", () => {
+        const second = createCourse("Second Course", base.instructor.id);
+        enroll(base.course.id, daysAgo(5), daysAgo(1));
+        enroll(second.id, daysAgo(5));
+        enroll(second.id, daysAgo(5));
+        enroll(second.id, daysAgo(5));
+
+        const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+        expect(overview.totals.completionRate).toBe(0.25);
+      });
+    });
+
+    describe("average rating", () => {
+      it("averages every rating regardless of the range and reports the count", () => {
+        rate(base.course.id, 5, daysAgo(1));
+        rate(base.course.id, 4, daysAgo(200));
+        rate(base.course.id, 3, daysAgo(2000));
+
+        const overview = getInstructorOverview(base.instructor.id, "7d", NOW);
+
+        expect(overview.courses[0].averageRating).toBe(4);
+        expect(overview.courses[0].ratingCount).toBe(3);
+        expect(overview.totals.averageRating).toBe(4);
+        expect(overview.totals.ratingCount).toBe(3);
+      });
+
+      it("is null with a zero count when a course has no ratings", () => {
+        const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+        expect(overview.courses[0].averageRating).toBeNull();
+        expect(overview.courses[0].ratingCount).toBe(0);
+        expect(overview.totals.averageRating).toBeNull();
+        expect(overview.totals.ratingCount).toBe(0);
+      });
+
+      it("weights the total by rating count rather than averaging course averages", () => {
+        const second = createCourse("Second Course", base.instructor.id);
+        rate(base.course.id, 5, daysAgo(1));
+        rate(second.id, 2, daysAgo(1));
+        rate(second.id, 2, daysAgo(1));
+        rate(second.id, 2, daysAgo(1));
+
+        const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+        // (5 + 2 + 2 + 2) / 4, not (5 + 2) / 2
+        expect(overview.totals.averageRating).toBe(2.75);
+        expect(overview.totals.ratingCount).toBe(4);
+      });
     });
   });
 });
